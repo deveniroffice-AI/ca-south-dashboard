@@ -383,6 +383,8 @@ body { font-family: 'DM Sans', system-ui, sans-serif; background: var(--sand); c
   <input type="password" id="apiKeyInput" placeholder="sk-ant-api03-…" autocomplete="off" spellcheck="false" />
   <button class="btn-save-key" id="saveKeyBtn" onclick="saveApiKey()">Save</button>
   <span class="key-status" id="keyStatus"></span>
+  <span style="width:1px;height:20px;background:rgba(255,255,255,.15);margin:0 8px"></span>
+  <span class="key-status" id="asana-status"></span>
 </div>
 
 <div class="shell" id="appShell">
@@ -580,16 +582,16 @@ function getApiKey() { return sessionStorage.getItem('anthropic_api_key') || '';
 function saveApiKey() {
   const input = document.getElementById('apiKeyInput');
   const key = input.value.trim();
-  if (!key) { showToast('Please enter an API key', 'error'); return; }
+  if (!key) { toast('Please enter an API key', 'error'); return; }
   sessionStorage.setItem('anthropic_api_key', key);
   input.value = '';
   updateKeyUI();
-  showToast('API key saved for this session', 'success');
+  toast('API key saved for this session', 'success');
 }
 function clearApiKey() {
   sessionStorage.removeItem('anthropic_api_key');
   updateKeyUI();
-  showToast('API key cleared', 'info');
+  toast('API key cleared', 'info');
 }
 function updateKeyUI() {
   const banner = document.getElementById('apiKeyBanner');
@@ -611,13 +613,150 @@ function updateKeyUI() {
   }
 }
 document.getElementById('apiKeyInput').addEventListener('keydown', e => { if (e.key === 'Enter') saveApiKey(); });
-document.addEventListener('DOMContentLoaded', updateKeyUI);
+// updateKeyUI is called in Boot section via DOMContentLoaded
 
 /* ── Constants ──────────────────────────────────────────── */
 const API       = "https://api.anthropic.com/v1/messages";
 const ASANA_MCP = "https://mcp.asana.com/v2/mcp";
 const GCAL_MCP  = "https://gcal.mcp.claude.com/mcp";
 const MODEL     = "claude-sonnet-4-20250514";
+
+/* ── Asana OAuth Config ─────────────────────────────────── */
+const ASANA_CLIENT_ID     = '1213846462342989';
+const ASANA_CLIENT_SECRET = 'c892c81b3c3ad1ba07e35b1d2b36e783';
+const ASANA_REDIRECT_URI  = window.location.origin + window.location.pathname;
+const ASANA_AUTH_URL       = 'https://app.asana.com/-/oauth_authorize';
+const ASANA_TOKEN_URL      = 'https://app.asana.com/-/oauth_token';
+
+/* ── Asana OAuth Helpers ────────────────────────────────── */
+function getAsanaToken() {
+  const data = sessionStorage.getItem('asana_oauth');
+  if (!data) return null;
+  try { return JSON.parse(data); } catch { return null; }
+}
+
+function saveAsanaToken(tokenData) {
+  tokenData.saved_at = Date.now();
+  sessionStorage.setItem('asana_oauth', JSON.stringify(tokenData));
+  updateAsanaUI();
+}
+
+function clearAsanaToken() {
+  sessionStorage.removeItem('asana_oauth');
+  updateAsanaUI();
+  toast('Asana disconnected');
+}
+
+function isAsanaTokenExpired() {
+  const t = getAsanaToken();
+  if (!t || !t.saved_at || !t.expires_in) return true;
+  const elapsed = (Date.now() - t.saved_at) / 1000;
+  return elapsed >= (t.expires_in - 120); // refresh 2min before expiry
+}
+
+function startAsanaOAuth() {
+  const params = new URLSearchParams({
+    client_id: ASANA_CLIENT_ID,
+    redirect_uri: ASANA_REDIRECT_URI,
+    response_type: 'code',
+    resource: 'https://mcp.asana.com/v2',
+    state: 'asana_oauth_' + Math.random().toString(36).slice(2)
+  });
+  sessionStorage.setItem('asana_oauth_state', params.get('state'));
+  window.location.href = ASANA_AUTH_URL + '?' + params.toString();
+}
+
+async function exchangeAsanaCode(code) {
+  try {
+    const body = new URLSearchParams({
+      grant_type: 'authorization_code',
+      client_id: ASANA_CLIENT_ID,
+      client_secret: ASANA_CLIENT_SECRET,
+      redirect_uri: ASANA_REDIRECT_URI,
+      code: code
+    });
+    const res = await fetch(ASANA_TOKEN_URL, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+      body: body.toString()
+    });
+    if (!res.ok) {
+      const err = await res.json().catch(() => ({}));
+      throw new Error(err.error_description || err.error || 'Token exchange failed');
+    }
+    const tokenData = await res.json();
+    saveAsanaToken(tokenData);
+    toast('Connected to Asana!');
+    return tokenData;
+  } catch (e) {
+    console.error('Asana OAuth error:', e);
+    toast('Asana auth failed: ' + e.message);
+    return null;
+  }
+}
+
+async function refreshAsanaToken() {
+  const t = getAsanaToken();
+  if (!t || !t.refresh_token) { clearAsanaToken(); return null; }
+  try {
+    const body = new URLSearchParams({
+      grant_type: 'refresh_token',
+      client_id: ASANA_CLIENT_ID,
+      client_secret: ASANA_CLIENT_SECRET,
+      refresh_token: t.refresh_token
+    });
+    const res = await fetch(ASANA_TOKEN_URL, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+      body: body.toString()
+    });
+    if (!res.ok) { clearAsanaToken(); throw new Error('Refresh failed'); }
+    const tokenData = await res.json();
+    saveAsanaToken(tokenData);
+    return tokenData;
+  } catch (e) {
+    console.error('Token refresh error:', e);
+    toast('Asana session expired — please reconnect');
+    return null;
+  }
+}
+
+async function getValidAsanaToken() {
+  if (!getAsanaToken()) return null;
+  if (isAsanaTokenExpired()) {
+    const refreshed = await refreshAsanaToken();
+    return refreshed ? refreshed.access_token : null;
+  }
+  return getAsanaToken().access_token;
+}
+
+function updateAsanaUI() {
+  const t = getAsanaToken();
+  const el = document.getElementById('asana-status');
+  if (!el) return;
+  if (t && t.access_token) {
+    const name = t.data?.name || 'Asana';
+    el.className = 'key-status active';
+    el.innerHTML = '● Connected to Asana' +
+      ' <button class="btn-clear-key" onclick="clearAsanaToken()">Disconnect</button>';
+  } else {
+    el.className = 'key-status';
+    el.innerHTML = '<button class="btn sm" onclick="startAsanaOAuth()" style="font-size:11px">Connect to Asana</button>';
+  }
+}
+
+/* ── Handle OAuth callback on page load ─────────────────── */
+(function handleOAuthCallback() {
+  const params = new URLSearchParams(window.location.search);
+  const code = params.get('code');
+  const state = params.get('state');
+  if (code) {
+    // Clean URL
+    window.history.replaceState({}, document.title, window.location.pathname);
+    // Exchange code for token
+    exchangeAsanaCode(code);
+  }
+})();
 
 /* ── State ──────────────────────────────────────────────── */
 let S = {
@@ -652,11 +791,16 @@ const isOD = t => t.due_on && new Date(t.due_on) < today0() && !t.completed;
 /* ── API helpers ────────────────────────────────────────── */
 async function aiRaw(prompt, system, mcps) {
   const body = { model: MODEL, max_tokens: 4000, system: system || 'Respond ONLY with valid JSON.', messages: [{ role:'user', content: prompt }] };
-  if (mcps) body.mcp_servers = mcps;
+  if (mcps) {
+    body.mcp_servers = mcps;
+    body.tools = mcps.map(s => ({ type: 'mcp_toolset', mcp_server_name: s.name }));
+  }
   const apiKey = getApiKey();
-  if (!apiKey) { showToast('Set your Anthropic API key first', 'error'); throw new Error('No API key'); }
-  const res = await fetch(API, { method:'POST', headers:{'Content-Type':'application/json','x-api-key':apiKey,'anthropic-version':'2023-06-01','anthropic-dangerous-direct-browser-access':'true'}, body: JSON.stringify(body) });
-  if (!res.ok) throw new Error('HTTP ' + res.status);
+  if (!apiKey) { toast('Set your Anthropic API key first', 'error'); throw new Error('No API key'); }
+  const hdrs = {'Content-Type':'application/json','x-api-key':apiKey,'anthropic-version':'2023-06-01','anthropic-dangerous-direct-browser-access':'true'};
+  if (mcps) hdrs['anthropic-beta'] = 'mcp-client-2025-11-20';
+  const res = await fetch(API, { method:'POST', headers: hdrs, body: JSON.stringify(body) });
+  if (!res.ok) { const err = await res.json().catch(()=>({})); throw new Error(err?.error?.message || 'HTTP ' + res.status); }
   const d = await res.json();
   return d.content.filter(b=>b.type==='text').map(b=>b.text).join('');
 }
@@ -665,9 +809,14 @@ async function aiJSON(prompt, mcps) {
   try { return JSON.parse(txt.replace(/```json|```/gi,'').trim()); }
   catch(e) { console.error('JSON parse:', txt.slice(0,300)); return null; }
 }
-const asanaMCP = () => [{ type:'url', url: ASANA_MCP, name:'asana' }];
+async function asanaMCP() {
+  const token = await getValidAsanaToken();
+  const server = { type:'url', url: ASANA_MCP, name:'asana' };
+  if (token) server.authorization_token = token;
+  return [server];
+}
 const gcalMCP  = () => [{ type:'url', url: GCAL_MCP,  name:'gcal' }];
-const bothMCPs = () => [...asanaMCP(), ...gcalMCP()];
+async function bothMCPs() { return [...(await asanaMCP()), ...gcalMCP()]; }
 
 /* ── Toast ──────────────────────────────────────────────── */
 let toastTimer;
@@ -685,7 +834,7 @@ async function loadProjects() {
   try {
     const data = await aiJSON(
       'Use Asana MCP to get all projects this user has access to. Return JSON array, each: {id, name, task_count}. Max 15.',
-      asanaMCP()
+      await asanaMCP()
     );
     if (!Array.isArray(data)) throw new Error('unexpected response');
     S.projects = data;
@@ -721,9 +870,10 @@ async function loadTasks(projectId, colorIdx) {
   document.getElementById('task-list').innerHTML = `<div class="loading"><div class="spin"></div>Loading tasks…</div>`;
   document.getElementById('metrics-strip').style.display = 'none';
   try {
+    const mcp = await asanaMCP();
     const [taskData, memberData] = await Promise.all([
-      aiJSON(`Use Asana MCP to get all tasks in project "${projectId}". Return JSON array, each: {id, name, completed, due_on, assignee_name, assignee_id, priority, notes}. Max 80 tasks.`, asanaMCP()),
-      aiJSON(`Use Asana MCP to get members/users of the workspace for project "${projectId}". Return JSON array: [{id, name}]. Max 30.`, asanaMCP()),
+      aiJSON(`Use Asana MCP to get all tasks in project "${projectId}". Return JSON array, each: {id, name, completed, due_on, assignee_name, assignee_id, priority, notes}. Max 80 tasks.`, mcp),
+      aiJSON(`Use Asana MCP to get members/users of the workspace for project "${projectId}". Return JSON array: [{id, name}]. Max 30.`, mcp),
     ]);
     if (!Array.isArray(taskData)) throw new Error('bad tasks');
     S.tasks = taskData;
@@ -881,7 +1031,7 @@ async function toggleDone(id) {
   t.completed = !t.completed; renderTasks(); updateFilterCounts(); renderHealthCard(); renderMetrics();
   toast(t.completed ? '✓ Task completed' : 'Task reopened');
   try {
-    await aiRaw(`Use Asana MCP to mark task "${id}" as ${t.completed?'complete':'incomplete'}.`, null, asanaMCP());
+    await aiRaw(`Use Asana MCP to mark task "${id}" as ${t.completed?'complete':'incomplete'}.`, null, await asanaMCP());
   } catch { t.completed = !t.completed; renderTasks(); toast('⚠ Could not sync to Asana'); }
 }
 
@@ -933,7 +1083,7 @@ async function saveDetail() {
   try {
     await aiRaw(
       `Use Asana MCP to update task "${id}" with: name="${name}", notes="${notes}", due_on="${due}", priority="${priority}", completed=${status==='completed'}${assigneeId?`, assignee_id="${assigneeId}"`:''}. Confirm when done.`,
-      null, asanaMCP()
+      null, await asanaMCP()
     );
     // Update local state
     Object.assign(t, { name, notes, due_on: due||null, priority: priority||null, completed: status==='completed', assignee_name: assigneeName, assignee_id: assigneeId||null });
@@ -1105,7 +1255,7 @@ async function createTask() {
 - Priority: "${pri}"
 ${aid ? `- Assignee ID: "${aid}"` : ''}
 Return the created task as JSON: {id, name, completed, due_on, assignee_name, assignee_id, priority, notes}.`,
-      asanaMCP()
+      await asanaMCP()
     );
     if (result && result.id) {
       S.tasks.unshift(result);
@@ -1152,7 +1302,16 @@ document.addEventListener('keydown', e => {
 function esc(s) { return s.replace(/'/g,"\\'").replace(/"/g,'&quot;'); }
 
 /* ── Boot ────────────────────────────────────────────────── */
-loadProjects();
+document.addEventListener('DOMContentLoaded', () => {
+  updateKeyUI();
+  updateAsanaUI();
+  // Auto-refresh token if needed before loading
+  if (getAsanaToken() && isAsanaTokenExpired()) {
+    refreshAsanaToken().then(() => loadProjects());
+  } else {
+    loadProjects();
+  }
+});
 </script>
 </body>
 </html>
